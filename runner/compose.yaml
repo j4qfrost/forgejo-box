@@ -1,0 +1,15 @@
+# CI runner. Run it on a DIFFERENT machine from Forgejo: builds are heavy, and
+# whoever controls the Docker socket controls the host. Job containers do not get the socket.
+name: forgejo-runner
+services:
+  runner:
+    image: code.forgejo.org/forgejo/runner:13.3.0@sha256:99467ac759767c1e47088d766dc452d70a64cd737b077e9a374cf97927c2f015
+    container_name: forgejo-runner
+    restart: unless-stopped
+    user: "1000:${DOCKER_GID:?run register.sh first}"
+    network_mode: host
+    command: forgejo-runner daemon --config /config.yml
+    volumes:
+      - ./config.yml:/config.yml:ro
+      - ./data:/data
+      - /var/run/docker.sock:/var/run/docker.sock

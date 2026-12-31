@@ -1,0 +1,41 @@
+# Forgejo behind a Cloudflare Tunnel. No port is published beyond loopback.
+name: forgejo-box
+services:
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:17.0.5@sha256:cc87192575a363d76959d00d45a59d6412e965b48f06d43dca326fbbfaa0a8c5
+    container_name: forgejo
+    restart: unless-stopped
+    mem_limit: 1024m
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      FORGEJO__server__DOMAIN: ${DOMAIN}
+      FORGEJO__server__ROOT_URL: https://${DOMAIN}/
+      FORGEJO__server__DISABLE_SSH: "true"
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+    volumes:
+      - /srv/forgejo-box/data:/data
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/healthz | grep -q '\"pass\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
+  cloudflared:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    container_name: cloudflared
+    restart: unless-stopped
+    mem_limit: 256m
+    oom_score_adj: -800   # the front door dies last
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      forgejo:
+        condition: service_healthy

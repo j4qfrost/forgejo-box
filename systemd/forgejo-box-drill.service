@@ -1,0 +1,11 @@
+[Unit]
+Description=forgejo-box: Weekly restore drill
+After=docker.service network-online.target
+Wants=network-online.target
+OnFailure=forgejo-box-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/box drill
+TimeoutStartSec=3h
+Nice=10

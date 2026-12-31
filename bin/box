@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# box — operate a forgejo-box server. Run as root.
+set -euo pipefail
+ENVF=/etc/forgejo-box/env; OPT=/opt/forgejo-box; SRV=/srv/forgejo-box; DATA=$SRV/data; DB=$DATA/gitea/gitea.db
+STATE=/var/lib/forgejo-box; TAG=forgejo-box
+usage() { cat <<U
+usage: box <command>
+  up                 start or update the stack
+  backup             consistent DB dump + restic backup + retention (nightly timer)
+  drill              restore the latest backup into a scratch dir, verify and boot it offline (weekly timer)
+  doctor             check everything that has to be true for recovery to work
+  key-saved          confirm you stored the backup password somewhere other than this server
+  restore <id|latest> [--force]   replace this server's data with a backup, then start
+  retire             final backup, then stop everything (before moving to a new server)
+  runner-token       print a one-time registration token for a CI runner
+U
+exit 2; }
+[[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
+set -a; . $ENVF; set +a
+for v in B2_ACCOUNT_ID B2_ACCOUNT_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do [[ -n ${!v:-} ]] || unset $v; done
+export RESTIC_CACHE_DIR=/var/cache/restic
+install -d -m 700 $STATE
+dc() { local p=(); [[ -n ${TUNNEL_TOKEN:-} ]] && p=(--profile tunnel); docker compose --env-file $ENVF -f $OPT/compose.yaml "${p[@]}" "$@"; }
+die() { echo "FAIL: $*" >&2; exit 1; }
+lock() { exec 9>$STATE/lock; flock -w 3600 9 || die "another box command is running"; }
+latest() { restic snapshots --no-lock --json --tag $TAG | python3 -c 'import json,sys
+s=sorted(json.load(sys.stdin),key=lambda s:s["time"]); print(s[-1]["id"],s[-1]["time"][:19]) if s else sys.exit("no snapshots")'; }
+age_h() { echo $(( ($(date +%s) - $(date -u -d "$1" +%s)) / 3600 )); }
+
+fsck_all() { # <data dir>
+  local n=0 bad=0 r
+  while IFS= read -r -d '' r; do n=$((n+1)); git -c safe.directory='*' -C "$r" fsck --no-progress >/dev/null 2>&1 || { bad=$((bad+1)); echo "fsck failed: $r" >&2; }
+  done < <(find "$1/git" -maxdepth 4 -type d -name '*.git' -print0 2>/dev/null)
+  echo "git fsck: $n repositories, $bad bad"; [[ $bad == 0 ]]
+}
+
+backup() {
+  restic cat config >/dev/null 2>&1 || restic init
+  restic unlock            # removes only STALE locks; a crashed run must not block retention forever
+  # The live DB file can be mid-write, so back up a consistent copy instead. DB first, files second:
+  # a push in between leaves extra git objects, never a DB row whose data is missing.
+  rm -f $SRV/dump/gitea.db; sqlite3 $DB ".timeout 30000" ".backup $SRV/dump/gitea.db"
+  [[ $(sqlite3 $SRV/dump/gitea.db 'pragma integrity_check') == ok ]] || die "database dump is corrupt"
+  restic backup --tag $TAG --host $TAG --exclude "$DB*" --exclude "$DATA/gitea/log" \
+    --exclude "$DATA/gitea/indexers" --exclude "$DATA/gitea/sessions" $DATA $SRV/dump
+  restic forget --tag $TAG --host $TAG --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
+  [[ $(date +%u) != 7 ]] || restic check --read-data-subset=5%
+  date +%s > $STATE/last-backup
+  [[ -z ${HEARTBEAT_URL:-} ]] || curl -fsS -m 20 --retry 3 -o /dev/null "$HEARTBEAT_URL" || echo "warning: heartbeat ping failed" >&2
+}
+
+fetch() { # <snapshot> <empty dir>: restore and put the DB dump in place
+  restic restore --no-lock "$1" --target "$2" >/dev/null
+  mv "$2$SRV/dump/gitea.db" "$2$DB"; chown 1000:1000 "$2$DB"
+  [[ $(sqlite3 "$2$DB" 'pragma integrity_check') == ok ]] || die "restored database is corrupt"
+}
+
+drill() {
+  local id when h img ok=
+  read -r id when < <(latest) || true; [[ -n ${id:-} ]] || die "no snapshots"
+  h=$(age_h "$when"); echo "snapshot ${id:0:8} from $when UTC (${h}h old)"; (( h <= 30 )) || die "latest backup is ${h}h old (limit 30h)"
+  t=$(mktemp -d $SRV/drill.XXXXXX)   # global: the EXIT trap needs it after this function returns
+  trap 'docker rm -f forgejo-drill >/dev/null 2>&1 || true; rm -rf "$t"' EXIT
+  fetch "$id" "$t"; fsck_all "$t$DATA" || die "git fsck"
+  local rows dirs; rows=$(sqlite3 "$t$DB" 'select count(*) from repository'); dirs=$(find "$t$DATA/git" -maxdepth 4 -type d -name '*.git' ! -name '*.wiki.git' 2>/dev/null | wc -l)
+  echo "repositories: $rows in database, $dirs on disk"; (( dirs >= rows )) || die "repositories missing from the backup"
+  img=$(dc config --images forgejo | head -1)
+  # No network: a restored copy must never send webhooks, mail or mirror pushes.
+  docker run -d --name forgejo-drill --network none -e FORGEJO__cron__ENABLED=false -e FORGEJO__actions__ENABLED=false -v "$t$DATA:/data" "$img" >/dev/null
+  for _ in $(seq 60); do docker exec forgejo-drill wget -qO- http://127.0.0.1:3000/api/healthz 2>/dev/null | grep -q '"pass"' && { ok=1; break; }; sleep 2; done
+  [[ -n $ok ]] || { docker logs --tail 20 forgejo-drill >&2; die "restored Forgejo did not become healthy"; }
+  date +%s > $STATE/last-drill; echo "DRILL PASSED: the backup restores and boots"
+}
+
+restore() {
+  local want=${1:-} force=${2:-} id when t; [[ -n $want ]] || usage
+  if [[ -e $DB && $force != --force ]]; then die "this server already has data; add --force to replace it (the old data is kept aside)"; fi
+  if [[ $want == latest ]]; then read -r id when < <(latest) || true; [[ -n ${id:-} ]] || die "no snapshots"; echo "restoring ${id:0:8} from $when UTC"; else id=$want; fi
+  t=$(mktemp -d $SRV/restore.XXXXXX); fetch "$id" "$t"; fsck_all "$t$DATA" || die "git fsck (restored files left in $t)"
+  dc down 2>/dev/null || true
+  if [[ -e $DB ]]; then mv $DATA "$SRV/data.before-restore-$(date +%s)"; else rm -rf $DATA; fi
+  mv "$t$DATA" $DATA; rm -rf "$t"
+  dc up -d --wait; echo "restored and running"
+}
+
+doctor() {
+  local bad=0 v h
+  ok() { echo "ok    $*"; }; no() { echo "FAIL  $*"; bad=1; }; warn() { echo "warn  $*"; }
+  [[ $(docker inspect -f '{{.State.Health.Status}}' forgejo 2>/dev/null) == healthy ]] && ok "Forgejo is healthy" || no "Forgejo is not healthy"
+  if [[ -n ${TUNNEL_TOKEN:-} ]]; then
+    curl -fsS -m 15 "https://$DOMAIN/api/v1/version" >/dev/null 2>&1 && ok "https://$DOMAIN answers" || no "https://$DOMAIN does not answer (tunnel route?)"
+  else warn "no tunnel configured; reachable on 127.0.0.1:3000 only"; fi
+  if read -r _ v < <(latest 2>/dev/null) && [[ -n $v ]]; then h=$(age_h "$v"); (( h <= 30 )) && ok "latest backup is ${h}h old" || no "latest backup is ${h}h old"; else no "no backup found in the repository"; fi
+  [[ $RESTIC_REPOSITORY != /* ]] && ok "backups are off this server" || no "backups are on this same server's disk"
+  [[ -f $STATE/last-drill ]] && (( $(date +%s) - $(cat $STATE/last-drill) < 9*86400 )) && ok "restore drill passed in the last 9 days" || no "no recent restore drill (run: box drill)"
+  for v in backup drill; do systemctl is-active -q forgejo-box-$v.timer && ok "$v timer is active" || no "$v timer is not active"; done
+  [[ -f $STATE/key-saved ]] && ok "backup password confirmed saved elsewhere" || no "backup password not confirmed saved elsewhere (run: box key-saved)"
+  [[ -n ${ALERT_WEBHOOK:-}${HEARTBEAT_URL:-} ]] && ok "failure alerts configured" || no "no ALERT_WEBHOOK or HEARTBEAT_URL: failures would be silent"
+  v=$(df --output=pcent $SRV | tail -1 | tr -dc 0-9); (( v < 80 )) && ok "disk ${v}% used" || no "disk ${v}% used"
+  return $bad
+}
+
+key_saved() {
+  echo "Without RESTIC_PASSWORD the backups cannot be read by anyone. Store it, plus the storage"
+  echo "credentials, outside this server AND outside anything this server or these backups protect."
+  echo "Show it with:  sudo grep -E '^(RESTIC|B2|AWS)_' $ENVF"
+  read -rp "Type the last 8 characters of RESTIC_PASSWORD from your saved copy: " x
+  [[ $x == "${RESTIC_PASSWORD: -8}" ]] || die "does not match"
+  touch $STATE/key-saved; echo "recorded"
+}
+
+cmd=${1:-}; shift || true
+case $cmd in
+  up) dc up -d --wait --remove-orphans ;;
+  backup) lock; backup ;;
+  drill) lock; drill ;;
+  restore) lock; restore "$@" ;;
+  doctor) doctor ;;
+  key-saved) key_saved ;;
+  retire) lock; systemctl disable --now forgejo-box-backup.timer forgejo-box-drill.timer
+    docker stop cloudflared >/dev/null 2>&1 || true   # no writes after the final backup
+    docker stop forgejo >/dev/null; backup; dc down
+    echo "retired. On the new server: sudo ./install.sh --restore" ;;
+  runner-token) docker exec -u git forgejo forgejo forgejo-cli actions generate-runner-token ;;
+  alert) # called by systemd OnFailure
+    msg="forgejo-box ${DOMAIN}: ${1:-unknown} FAILED. Run: journalctl -u ${1:-} -n 50"; echo "$msg"
+    [[ -z ${ALERT_WEBHOOK:-} ]] || python3 -c 'import json,sys; print(json.dumps({"content":sys.argv[1],"text":sys.argv[1]}))' "$msg" | curl -fsS -m 20 -H 'Content-Type: application/json' -d @- "$ALERT_WEBHOOK" ;;
+  *) usage ;;
+esac

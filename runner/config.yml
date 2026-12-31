@@ -1,0 +1,13 @@
+runner:
+  file: /data/.runner
+  capacity: 2
+  timeout: 1h
+  labels:
+    - docker:docker://node:22-bookworm
+cache:
+  enabled: false
+container:
+  privileged: false
+  docker_host: "-"     # never hand the socket to jobs
+  options: --memory=4g --cpus=2
+  valid_volumes: []

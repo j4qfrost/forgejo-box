@@ -1,0 +1,6 @@
+[Unit]
+Description=forgejo-box: alert for %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/box alert %i
